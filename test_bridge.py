@@ -1,4 +1,7 @@
 import json
+import tempfile
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 import rex_bark as bridge
@@ -14,37 +17,27 @@ class Bridge(unittest.TestCase):
     def test_filter(self):
         for line in ["{", "null", event("child_exited"), event("bell"), event(title=[]),
                      event(title="a").replace("terminal", "other")]:
-            self.assertIsNone(bridge.notification(line))
-        self.assertEqual(bridge.notification(event("bell"), True), ("Rex", "Terminal bell"))
+            self.assertIsNone(bridge.parse(line))
+        self.assertEqual(bridge.parse(event("bell"), True)[3:5], ("Rex", "Terminal bell"))
 
     def test_duplicate(self):
         send = Mock()
         line = event(body="완료")
         bridge.forward([line, line, event(block="b", body="완료")], send, False)
         self.assertEqual(send.call_count, 2)
-        send.assert_called_with("Rex", "완료")
-
-    def test_failure(self):
-        send = Mock(side_effect=[TimeoutError(), None])
-        bridge.forward([event(title="a")]*2, send, False)
-        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args.args[0][2], "done")
 
     @patch("urllib.request.build_opener")
     def test_post(self, opener):
         response = opener.return_value.open.return_value.__enter__.return_value
         response.read.return_value = b'{"code":200}'
-        bridge.push("https://example.org", "dummy", "a", "b")
+        bridge.push("https://example.org", "dummy", title="a", body="b")
         req = opener.return_value.open.call_args.args[0]
         self.assertEqual(req.full_url, "https://example.org/push")
         self.assertEqual(json.loads(req.data)["device_key"], "dummy")
         response.read.return_value = b'{"code":400}'
         with self.assertRaises(ValueError):
-            bridge.push("https://example.org", "dummy", "a", "b")
-
-    def test_disconnected(self):
-        send = Mock(side_effect=[bridge.http.client.IncompleteRead(b""), None])
-        bridge.forward([event(title="first"), event(title="next")], send, False)
-        send.assert_called_with("next", "Rex")
+            bridge.push("https://example.org", "dummy", title="a", body="b")
 
     @patch("rex_bark.read_key")
     def test_invalid_origin(self, read):
@@ -56,3 +49,83 @@ class Bridge(unittest.TestCase):
 
     def test_redirect(self):
         self.assertIsNone(bridge.NoRedirect().redirect_request(None, None, 302, "", {}, "https://other"))
+
+    def test_agent_status(self):
+        for state, expected in (("blocked", "question"), ("error", "stop"), ("done", "done")):
+            item = bridge.parse(event("program_status_changed", record=dict(
+                state=state, effective_app="claude", msg="테스트")))
+            result = bridge.render(item, None, bridge.DEFAULTS)
+            self.assertIn("Claude Code", result["title"])
+            self.assertIn("테스트", result["body"])
+            self.assertEqual(result["sound"], bridge.SOUNDS[expected])
+        for state in ("working", "idle", "unknown"):
+            self.assertIsNone(bridge.parse(event("program_status_changed", record=dict(state=state))))
+
+    def test_desktop(self):
+        for text, expected in (("Questions", "question"), ("입력 필요", "question"),
+                               ("Stop", "stop"), ("Completed", "done"), ("Info", "notification")):
+            self.assertEqual(bridge.parse(event(title=text))[2], expected)
+
+    @patch("rex_bark.lookup")
+    def test_context(self, lookup):
+        block = dict(block_id="block:one", label="API")
+        lookup.side_effect = [dict(label="Work", windows=[dict(layers=[dict(blocks=[block])])]),
+                              dict(foreground=dict(name="codex"))]
+        settings = dict(bridge.DEFAULTS, url="demo://go/{session}?b={pane}")
+        item = ("session:abc", "block:one", "done", "OK", "42", "")
+        payload = bridge.render(item, "rex", settings)
+        self.assertEqual(payload["url"], "demo://go/session%3Aabc?b=block%3Aone")
+        self.assertEqual(payload["title"], "Codex · Done · Work")
+        self.assertIn("API", payload["body"])
+        self.assertNotIn("Work", payload["icon"])
+        self.assertEqual(payload["group"], "Rex · Work")
+
+    def test_backpressure(self):
+        send = Mock(side_effect=[bridge.queue.Full(), None])
+        with self.assertLogs():
+            bridge.forward([event(body="abc")]*2, send, False)
+        self.assertEqual(send.call_count, 2)
+
+    @patch("rex_bark.time.sleep")
+    @patch("rex_bark.push")
+    def test_retry(self, push, sleep):
+        push.side_effect = [ConnectionRefusedError(), None]
+        bridge.deliver("https://example.org", "dummy", {})
+        self.assertEqual(push.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    @patch("rex_bark.threading.Thread")
+    @patch("rex_bark.subprocess.Popen", side_effect=FileNotFoundError)
+    @patch("rex_bark.time.sleep", side_effect=[None]*7+[KeyboardInterrupt])
+    def test_backoff(self, sleep, popen, thread):
+        with self.assertLogs(), self.assertRaises(KeyboardInterrupt):
+            bridge.run("rex", "unused", "dummy", bridge.DEFAULTS)
+        self.assertEqual([x.args[0] for x in sleep.call_args_list], [1, 2, 4, 8, 16, 32, 60, 60])
+
+    def test_limit(self):
+        recent = {}
+        bridge.forward((event(body=str(i)) for i in range(500)), lambda x: None, False, recent)
+        self.assertLessEqual(len(recent), 256)
+
+    @patch("rex_bark.read_key", return_value="private-test-value")
+    @patch("rex_bark.subprocess.run")
+    def test_lifecycle(self, run, key):
+        run.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(cmd, int(cmd[1]=="print"))
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "app"
+            agent = Path(d) / "agent.plist"
+            with patch.multiple(bridge, HOME=home, CONFIG=home/"settings.json", AGENT=agent):
+                args = ["bridge", "install", "https://example.org", "--reuse-key", "--rex",
+                        "/bin/echo", "--sound", "done=glass", "--url", "rex://"]
+                with patch("sys.argv", args):
+                    bridge.main()
+                    bridge.main()
+                data = bridge.plistlib.loads(agent.read_bytes())
+                self.assertTrue(data["KeepAlive"])
+                self.assertNotIn(b"private-test-value", agent.read_bytes())
+                self.assertEqual(json.loads(bridge.CONFIG.read_text())["sounds"]["done"], "glass")
+                with patch("sys.argv", ["bridge", "uninstall"]):
+                    bridge.main()
+                self.assertFalse(home.exists())
+                self.assertFalse(agent.exists())
+                self.assertIn("delete-generic-password", run.call_args.args[0])

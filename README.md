@@ -1,30 +1,65 @@
 # rex-bark
 
-Forward Rex desktop notifications to Bark on macOS. Requires Rex 1.0.1 or compatible, Python 3.10+ and a logged-in GUI session. No Python dependencies.
+A macOS LaunchAgent that forwards Rex terminal notifications and [OSC 7501 status reports](https://www.superlogical.com/rex/docs/build/program-status) to Bark. Requires Python 3.9+, a logged-in user and Rex 1.0.1 or compatible. No third-party Python packages.
 
-Download `rex_bark.py` and `SHA256SUMS` from [Releases](https://github.com/hwajin-me/rex-bark/releases). In that directory run:
+## Install or upgrade
+
+Download **rex_bark.py** and **SHA256SUMS** from [Releases](https://github.com/hwajin-me/rex-bark/releases). In the download directory:
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 python3 rex_bark.py install https://bark.example.org
-python3 rex_bark.py test https://bark.example.org
+python3 rex_bark.py test --event question --message 'Review the build?'
 ```
 
-Replace the example origin with your HTTPS Bark server. Enter the device key at the hidden prompt. Installation stores it in the login Keychain, copies the script to Application Support and starts a per-user LaunchAgent. Add `--bell` to install for terminal bells. Repeat installation to upgrade or change settings. The test sends a real push.
-
-All local Rex sessions are monitored via `rex events --all --json`. Only terminal desktop notification titles and bodies (up to 150 and 700 characters respectively) and optional generic bells are forwarded. Programs can put sensitive information in notifications. Use a trusted server. Identical messages from one pane are suppressed for three seconds. Delivery is best effort. Events during downtime or failed requests are not replayed. launchd restarts the listener on disconnect without starting Rex.
-
-## Remove
-
-Replace the origin below with the one used at installation.
+Replace the example with your HTTPS Bark origin. Enter the device key at the hidden prompt. The test sends a real push. To upgrade an existing installation or update options, use the downloaded script:
 
 ```sh
-launchctl bootout "gui/$(id -u)/local.rex-bark"
-rm "$HOME/Library/LaunchAgents/local.rex-bark.plist"
-rm "$HOME/Library/Application Support/local.rex-bark/rex_bark.py"
-security delete-generic-password -a https://bark.example.org -s local.rex-bark
+python3 rex_bark.py install --reuse-key --url 'rex://' \
+  --sound question=minuet --sound done=chime --sound stop=alarm
 ```
+
+Options persist across upgrades. Use `--url ''` to remove the tap action. Use `--no-icons` to disable remote icons, `--bell` for terminal bells, or `--no-bell` to turn them back off. Sound names are [Bark sounds](https://github.com/Finb/Bark/tree/master/Sounds) without the extension, including `silence`.
+
+## Agent events
+
+| Rex input | Bark event | Default sound |
+|---|---|---|
+| blocked, including questions and approvals | question | minuet |
+| done | done | chime |
+| error or Stop in a desktop notification | stop | alarm |
+| other desktop notification | notification | bell |
+| optional bell | bell | bell |
+
+Idle, working, record removal and ordinary process exit do not imply Stop. Desktop notifications use English and Korean keyword matching. A CLI sending neither status nor desktop notifications needs a hook. For example, invoke this command from a trusted agent hook running in a Rex pane:
+
+```sh
+python3 "$HOME/Library/Application Support/local.rex-bark/rex_bark.py" notify \
+  --event stop --app 'Claude Code' --message 'Agent stopped'
+```
+
+Use `--app codex`, `--app agy` or `--app omp` as appropriate. Choose the event explicitly. Do not interpolate untrusted terminal content into shell commands. No agent configuration is changed. Enabling both a hook and native reporting may produce two alerts.
+
+Titles use the reporting app or foreground process, event and session. Bodies show the pane label (or window), short pane ID and supplied notification text. Closed panes may only have IDs. Bark groups by session label. Eight terminal icons are selected by hashing the session and pane IDs. Colors may repeat.
+
+## Tap actions and privacy
+
+Bark receives the optional URL with the push. Use a trusted custom scheme or HTTPS universal link supported by your iOS app. The example `rex://` is a launch candidate, unverified on iOS. It does not select a specific pane. For an app that supports routing, `--url 'example://open/{session}?pane={pane}'` inserts percent-encoded Rex IDs. This is a template example, not a Rex route. Never put secrets in URLs.
+
+All sessions on the local Rex server are monitored. Session and pane labels, program names and notification text may be sensitive. No scrollback is read. Use a trusted Bark server. The device key stays in the login Keychain and is sent to the configured origin via HTTPS POST. Icon downloads from GitHub expose the chosen icon number to GitHub, without labels or IDs.
+
+## Operation and removal
+
+The agent starts at GUI login, reconnects with a 1–60 second backoff and does not start Rex. Delivery is best effort. The queue holds 64 messages. A full queue drops new events. Identical events are suppressed for three seconds. Some network failures and server errors get one retry, which may duplicate a push. No offline replay. Logs rotate at 128 KiB with one backup.
+
+```sh
+launchctl print "gui/$(id -u)/local.rex-bark"
+tail "$HOME/Library/Application Support/local.rex-bark/errors.log"
+python3 "$HOME/Library/Application Support/local.rex-bark/rex_bark.py" uninstall
+```
+
+Uninstall stops the agent and removes its plist, installed script, settings, logs and current key. Append `--keep-key` to retain the key. Downloaded files and unrelated files are left alone. Uninstall before switching servers. If Python or Rex moves, reinstall from the download using a working Python and `--reuse-key`.
 
 ## Development
 
-Run `python3 -B -m unittest -v`. Tests use synthetic [Rex events](https://www.superlogical.com/rex/docs/reference/events) and mocked HTTP. CI tests pushes and pull requests on macOS. Push a semantic version tag such as `v1.0.0` to publish a GitHub release after tests pass.
+Run `python3 -B -m unittest -v` for offline tests. Releases use semantic version tags and a SHA-256 checksum.

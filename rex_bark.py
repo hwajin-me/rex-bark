@@ -1,40 +1,135 @@
-"""Forward Rex desktop notifications to Bark on macOS."""
+"""Forward Rex notifications and agent status to Bark on macOS."""
 import argparse
 import getpass
+import hashlib
 import http.client
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
+from pathlib import Path
 import plistlib
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
-from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+VERSION = "1.1.0"
 LABEL = "local.rex-bark"
+HOME = Path.home() / "Library/Application Support" / LABEL
 AGENT = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+CONFIG = HOME / "settings.json"
+SOUNDS = {"question": "minuet", "done": "chime", "stop": "alarm",
+          "notification": "bell", "bell": "bell"}
+DEFAULTS = {"sounds": SOUNDS, "url": "", "icons": True, "bell": False}
+ICONS = "https://raw.githubusercontent.com/hwajin-me/rex-bark/v1.1.0/icons/"
+FAILURES = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException,
+            RecursionError, subprocess.SubprocessError)
 
 
-def notification(line, bell=False):
+def classify(text):
+    if re.search(r'\?|질문|승인|입력 필요|\b(question[s]?|permission|approval|waiting for (your )?input|needs your)\b', text, re.I):
+        return "question"
+    if re.search(r'중단|정지|실패|\b(stop(ped)?|interrupt(ed)?|failed|error|cancelled|canceled)\b', text, re.I):
+        return "stop"
+    if re.search(r'완료|종료|\b(done|completed?|finished|ready|success)\b', text, re.I):
+        return "done"
+    return "notification"
+
+
+def parse(line, bell=False):
     try:
         outer = json.loads(line)
-        event = outer["payload"]["event"]
+        envelope = outer["payload"]
+        event = envelope["event"]
         block = event["payload"]
         if (outer["type"] != "session_event" or event["type"] != "block_event"
                 or block["creator_name"] != "com.superlogical.terminal"):
             return
-        if block["name"] == "bell" and bell:
-            return "Rex", "Terminal bell"
-        if block["name"] == "desktop_notification":
-            data = block["payload"]
+        sid, bid = envelope.get("session_id", ""), block.get("block_id", "")
+        name, data = block["name"], block.get("payload", {})
+        app = ""
+        if name == "program_status_changed":
+            record = data["record"]
+            state = record["state"]
+            kind = {"blocked": "question", "error": "stop", "done": "done"}.get(state)
+            if not kind:
+                return
+            app = record.get("effective_app") or record.get("app", "")
+            title = record.get("title") or record.get("kind") or state
+            body = record.get("msg", "")
+        elif name == "desktop_notification":
             title, body = data.get("title", ""), data.get("body", "")
-            if isinstance(title, str) and isinstance(body, str) and (title or body):
-                return title[:150] or "Rex", body[:700] or "Rex"
+            if not (title or body):
+                return
+            kind = classify(title + " " + body)
+        elif name == "bell" and bell:
+            title, body, kind = "Rex", "Terminal bell", "bell"
+        else:
+            return
+        if all(isinstance(v, str) for v in (sid, bid, title, body, app)):
+            return sid, bid, kind, title[:150], body[:700], app[:48]
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return
+
+
+def lookup(rex, *args):
+    return json.loads(subprocess.check_output(
+        [rex, *args, "--autostart=false"], timeout=2, stderr=subprocess.DEVNULL))
+
+
+def context(rex, sid, bid, app):
+    session, pane = sid[-6:] or "Rex", bid[-6:] or "Terminal"
+    if sid.startswith("session:") and bid.startswith("block:"):
+        try:
+            view = lookup(rex, "session", "inspect", sid, "--json")
+            session = view.get("label") or session
+            for window in view["windows"]:
+                for layer in window["layers"]:
+                    for block in layer["blocks"]:
+                        if block["block_id"] == bid:
+                            label = block.get("label")
+                            if label and label not in ("shell", "terminal"):
+                                pane = label + " · " + pane
+                            elif window.get("label"):
+                                pane = window["label"] + " · " + pane
+            if not app:
+                proc = lookup(rex, "block", "call", "-s", sid, "-b", bid, "process")
+                fg = proc.get("foreground") or {}
+                app = fg.get("name", "")
+                if app in ("node", "bun", "python", "python3"):
+                    app = Path(fg.get("script") or app).stem
+        except FAILURES:
+            pass
+    return session[:50], pane[:42], app[:48]
+
+
+def render(item, rex, settings):
+    sid, bid, kind, title, body, app = item
+    session, pane, app = context(rex, sid, bid, app)
+    agents = {"claude": "Claude Code", "agy": "agy", "codex": "Codex",
+              "omp": "OMP", "oh-my-pi": "OMP", "antigravity": "agy"}
+    match = re.search(r'\b(claude|codex|agy|omp|oh-my-pi|antigravity)\b',
+                      app + " " + title, re.I)
+    agent = agents[match[0].lower()] if match else app or "Rex"
+    detail = " — ".join(dict.fromkeys(x for x in (title, body) if x))
+    payload = dict(title=f"{agent} · {kind.title()} · {session}",
+                   body=f"{pane}\n{detail}", group="Rex · " + session,
+                   sound=settings["sounds"][kind])
+    if settings["icons"]:
+        index = hashlib.sha256((sid + "/" + bid).encode()).digest()[0] % 8
+        payload["icon"] = ICONS + str(index) + ".png"
+    if settings["url"]:
+        payload["url"] = settings["url"].replace("{session}", quote(sid, safe="")).replace(
+            "{pane}", quote(bid, safe=""))
+    return payload
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -42,89 +137,223 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def push(server, key, title, body):
-    data = json.dumps(dict(device_key=key, title=title, body=body, group="Rex"),
-                      ensure_ascii=False).encode()
+def push(server, key, **payload):
+    data = json.dumps(dict(device_key=key, **payload)).encode()
     req = urllib.request.Request(server + "/push", data, {"Content-Type": "application/json"})
     with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as response:
         if json.loads(response.read(65536))["code"] != 200:
             raise ValueError("Bark rejected push")
 
 
-def forward(lines, send, bell):
-    recent = {}
+def deliver(server, key, payload):
+    for attempt in range(2):
+        try:
+            return push(server, key, **payload)
+        except (urllib.error.URLError, ConnectionError) as error:
+            if attempt or isinstance(error, urllib.error.HTTPError) and error.code < 500:
+                raise
+            time.sleep(1)
+
+
+def forward(lines, send, bell, recent=None):
+    if recent is None:
+        recent = {}
     for line in lines:
-        msg = notification(line, bell)
-        if not msg:
+        item = parse(line, bell)
+        if not item:
             continue
         now = time.monotonic()
-        identity = (json.loads(line)["payload"]["event"]["payload"].get("block_id"), msg)
-        if not isinstance(identity[0], (str, type(None))):
-            continue
-        recent = {k: t for k, t in recent.items() if now - t < 3}
-        if identity in recent:
+        while recent and now - next(iter(recent.values())) >= 3:
+            recent.pop(next(iter(recent)))
+        if item in recent:
             continue
         try:
-            send(*msg)
-            recent[identity] = time.monotonic()
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, RecursionError) as error:
-            print("Push failed:", type(error).__name__, file=sys.stderr)
+            send(item)
+        except queue.Full:
+            logging.warning("Notification queue full")
+            continue
+        if len(recent) >= 256:
+            recent.pop(next(iter(recent)))
+        recent[item] = now
+
+
+def run(rex, server, key, settings):
+    pending = queue.Queue(64)
+
+    def worker():
+        while True:
+            item = pending.get()
+            try:
+                deliver(server, key, render(item, rex, settings))
+            except Exception as error:
+                logging.warning("Delivery failed: %s", type(error).__name__)
+
+    threading.Thread(target=worker, daemon=True).start()
+    delay, recent = 1, {}
+    while True:
+        started = time.monotonic()
+        try:
+            with subprocess.Popen([rex, "events", "--all", "--json", "--autostart=false"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                forward(proc.stdout, pending.put_nowait, settings["bell"], recent)
+        except OSError:
+            logging.warning("Rex unavailable")
+        if time.monotonic() - started > 30:
+            delay = 1
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+def account(server):
+    return ["-a", server, "-s", LABEL]
+
+
+def read_key(server):
+    return subprocess.check_output(["/usr/bin/security", "find-generic-password",
+                                    *account(server), "-w"], text=True,
+                                   stderr=subprocess.DEVNULL, timeout=15).strip()
+
+
+def atomic(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+    os.replace(tmp.name, path)
+
+
+def domain():
+    return f"gui/{os.getuid()}"
+
+
+def stop():
+    job = domain() + "/" + LABEL
+    for _ in range(15):
+        if subprocess.run(["launchctl", "print", job], capture_output=True).returncode:
+            return
+        subprocess.run(["launchctl", "bootout", job], capture_output=True)
+        time.sleep(.2)
+    sys.exit("Cannot stop LaunchAgent")
+
+
+def install(rex, server, settings):
+    dest = HOME / "rex_bark.py"
+    python = sys.executable
+    for candidate in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3"):
+        if Path(candidate).exists() and os.path.samefile(candidate, python):
+            python = candidate
+            break
+    argv = [python, str(dest), "run", server, "--rex", rex]
+    plist = plistlib.dumps(dict(Label=LABEL, ProgramArguments=argv, KeepAlive=True,
+                                 ThrottleInterval=30, ProcessType="Background"))
+    stop()
+    atomic(dest, Path(__file__).read_bytes())
+    atomic(CONFIG, json.dumps(settings, indent=2).encode())
+    atomic(AGENT, plist)
+    for _ in range(5):
+        if not subprocess.run(["launchctl", "bootstrap", domain(), str(AGENT)],
+                              capture_output=True).returncode:
+            return
+        time.sleep(.5)
+    sys.exit("LaunchAgent bootstrap failed")
+
+
+def uninstall(server, keep_key):
+    stop()
+    if not keep_key:
+        result = subprocess.run(["/usr/bin/security", "delete-generic-password",
+                                 *account(server)], capture_output=True)
+        if result.returncode not in (0, 44):
+            sys.exit("Keychain removal failed. Retry or use --keep-key.")
+    AGENT.unlink(missing_ok=True)
+    for name in ("rex_bark.py", "settings.json", "errors.log", "errors.log.1"):
+        (HOME / name).unlink(missing_ok=True)
+    if HOME.exists() and not any(HOME.iterdir()):
+        HOME.rmdir()
+
+
+def configure(args, parser):
+    settings = json.loads(CONFIG.read_text()) if CONFIG.exists() else dict(DEFAULTS)
+    settings["sounds"] = dict(SOUNDS, **settings.get("sounds", {}))
+    for value in args.sound:
+        kind, _, sound = value.partition("=")
+        if kind not in SOUNDS or not re.fullmatch("[A-Za-z0-9_-]{1,64}", sound):
+            parser.error("Expected --sound question=minuet or another known event")
+        settings["sounds"][kind] = sound
+    for name in ("url", "icons", "bell"):
+        if getattr(args, name) is not None:
+            settings[name] = getattr(args, name)
+    url = settings["url"]
+    if url:
+        parts = urlsplit(url)
+        if (not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url)
+                or parts.scheme in ("javascript", "data", "file", "http")
+                or (parts.scheme == "https" and not parts.hostname)
+                or parts.username or parts.password or any(c.isspace() for c in url)):
+            parser.error("Use an HTTPS or app link without credentials")
+    return settings
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "test", "run"])
-    parser.add_argument("server")
-    parser.add_argument("--bell", action="store_true")
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("action", choices=["install", "test", "run", "uninstall", "notify"])
+    parser.add_argument("server", nargs="?")
+    parser.add_argument("--bell", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--icons", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--sound", action="append", default=[], metavar="EVENT=NAME")
+    parser.add_argument("--url", help="App URL with optional {session} and {pane}")
+    parser.add_argument("--keep-key", action="store_true")
+    parser.add_argument("--reuse-key", action="store_true")
+    parser.add_argument("--event", choices=SOUNDS, default="notification")
+    parser.add_argument("--message", default="Bark connection test")
+    parser.add_argument("--app", default="")
     parser.add_argument("--rex", default=shutil.which("rex"))
     args = parser.parse_args()
-    server = args.server.rstrip("/")
+    previous = None
+    if AGENT.exists():
+        previous = plistlib.loads(AGENT.read_bytes())["ProgramArguments"][3]
+    server = (args.server or previous or "").rstrip("/")
     if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", server):
-        parser.error("Invalid server")
-    url = urlsplit(server)
-    if url.port == 0 or not (url.scheme == "https" and url.hostname and not
-            (url.username or url.password or url.query or url.fragment or url.path)):
         parser.error("Expected HTTPS origin")
-    account = ["-a", server, "-s", LABEL]
+    try:
+        if urlsplit(server).port == 0:
+            raise ValueError
+    except ValueError:
+        parser.error("Invalid port")
+    if previous and previous != server and args.action in ("install", "uninstall"):
+        parser.error("Uninstall the existing origin before switching servers")
+    if args.action == "uninstall":
+        uninstall(server, args.keep_key)
+        return
+    if args.action == "run":
+        logging.basicConfig(handlers=[RotatingFileHandler(HOME / "errors.log",
+                            maxBytes=131072, backupCount=1)], format="%(asctime)s %(message)s")
+    settings = configure(args, parser)
     if args.action == "install":
-        if not args.rex or not os.path.isabs(args.rex):
+        if not args.rex or not os.path.isabs(args.rex) or not os.access(args.rex, os.X_OK):
             parser.error("Rex executable required")
-        key = getpass.getpass("Bark device key: ")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", key):
-            parser.error("Invalid key format")
-        command = ["add-generic-password", "-U", *account, "-w", key]
-        subprocess.run(["/usr/bin/security", "-i"], input=" ".join(command)+"\n",
-                       text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if read_key(account) != key:
-            sys.exit("Keychain verification failed")
-        dest = Path.home() / "Library/Application Support" / LABEL / "rex_bark.py"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists() or not dest.samefile(__file__):
-            shutil.copyfile(__file__, dest)
-        argv = [sys.executable, str(dest), "run", server, "--rex", args.rex]
-        if args.bell:
-            argv.append("--bell")
-        AGENT.parent.mkdir(parents=True, exist_ok=True)
-        AGENT.write_bytes(plistlib.dumps(dict(Label=LABEL, ProgramArguments=argv,
-                                             KeepAlive=True, ThrottleInterval=10,
-                                             StandardErrorPath=str(dest.with_name("errors.log")))))
-        domain = f"gui/{os.getuid()}"
-        subprocess.run(["launchctl", "bootout", domain+"/"+LABEL], stderr=subprocess.DEVNULL)
-        subprocess.run(["launchctl", "bootstrap", domain, str(AGENT)], check=True)
+        if not args.reuse_key:
+            key = getpass.getpass("Bark device key: ")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", key):
+                parser.error("Invalid key format")
+            command = ["add-generic-password", "-U", *account(server), "-w", key]
+            subprocess.run(["/usr/bin/security", "-i"], input=" ".join(command)+"\n",
+                           text=True, check=True, capture_output=True)
+            if read_key(server) != key:
+                sys.exit("Keychain verification failed")
+        else:
+            read_key(server)
+        install(args.rex, server, settings)
         return
-    key = read_key(account)
-    if args.action == "test":
-        push(server, key, "Rex", "Bark connection test")
-        print("Bark accepted the notification")
+    key = read_key(server)
+    if args.action == "run":
+        run(args.rex, server, key, settings)
         return
-    with subprocess.Popen([args.rex, "events", "--all", "--json", "--autostart=false"],
-                          stdout=subprocess.PIPE) as proc:
-        forward(proc.stdout, lambda *msg: push(server, key, *msg), args.bell)
-
-
-def read_key(account):
-    return subprocess.check_output(["/usr/bin/security", "find-generic-password",
-                                    *account, "-w"], text=True).strip()
+    bid = os.getenv("REX_BLOCK", "")
+    sid = lookup(args.rex, "session", "inspect", bid, "--json")["session_id"] if bid and args.rex else ""
+    item = (sid, bid, args.event, "", args.message[:700], args.app)
+    push(server, key, **render(item, args.rex, settings))
+    print("Bark accepted the notification")
 
 
 if __name__ == "__main__":
