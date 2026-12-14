@@ -21,7 +21,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+STORE_URL = "https://apps.apple.com/app/id6813649254"
 LABEL = "local.rex-bark"
 HOME = Path.home() / "Library/Application Support" / LABEL
 AGENT = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
@@ -272,7 +273,9 @@ def uninstall(server, keep_key):
 
 
 def configure(args, parser):
-    settings = json.loads(CONFIG.read_text()) if CONFIG.exists() else dict(DEFAULTS)
+    settings = dict(DEFAULTS)
+    if CONFIG.exists():
+        settings.update(json.loads(CONFIG.read_text()))
     settings["sounds"] = dict(SOUNDS, **settings.get("sounds", {}))
     for value in args.sound:
         kind, _, sound = value.partition("=")
@@ -282,7 +285,9 @@ def configure(args, parser):
     for name in ("url", "icons", "bell"):
         if getattr(args, name) is not None:
             settings[name] = getattr(args, name)
-    url = settings["url"]
+    if args.tap is not None:
+        settings["url"] = STORE_URL if args.tap == "store" else ""
+    url = settings.setdefault("url", "")
     if url:
         parts = urlsplit(url)
         if (not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url)
@@ -301,7 +306,10 @@ def main():
     parser.add_argument("--bell", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--icons", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--sound", action="append", default=[], metavar="EVENT=NAME")
-    parser.add_argument("--url", help="App URL with optional {session} and {pane}")
+    tap = parser.add_mutually_exclusive_group()
+    tap.add_argument("--tap", choices=["store", "none"],
+                     help="Open Rex's App Store page or omit the link")
+    tap.add_argument("--url", help="App URL with optional {session} and {pane}")
     parser.add_argument("--keep-key", action="store_true")
     parser.add_argument("--reuse-key", action="store_true")
     parser.add_argument("--event", choices=SOUNDS, default="notification")

@@ -15,11 +15,11 @@ python3 rex_bark.py test --event question --message 'Review the build?'
 Replace the example with your HTTPS Bark origin. Enter the device key at the hidden prompt. The test sends a real push. To upgrade an existing installation or update options, use the downloaded script:
 
 ```sh
-python3 rex_bark.py install --reuse-key --url 'rex://' \
+python3 rex_bark.py install --reuse-key --tap store \
   --sound question=minuet --sound done=chime --sound stop=alarm
 ```
 
-Options persist across upgrades. Use `--url ''` to remove the tap action. Use `--no-icons` to disable remote icons, `--bell` for terminal bells, or `--no-bell` to turn them back off. Sound names are [Bark sounds](https://github.com/Finb/Bark/tree/master/Sounds) without the extension, including `silence`.
+Options persist across upgrades. Use `--tap none` to remove the tap action. Use `--no-icons` to disable remote icons, `--bell` for terminal bells, or `--no-bell` to turn them back off. Sound names are [Bark sounds](https://github.com/Finb/Bark/tree/master/Sounds) without the extension, including `silence`.
 
 ## Agent events
 
@@ -44,7 +44,9 @@ Titles use the reporting app or foreground process, event and session. Bodies sh
 
 ## Tap actions and privacy
 
-Bark receives the optional URL with the push. Use a trusted custom scheme or HTTPS universal link supported by your iOS app. The example `rex://` is a launch candidate, unverified on iOS. It does not select a specific pane. For an app that supports routing, `--url 'example://open/{session}?pane={pane}'` inserts percent-encoded Rex IDs. This is a template example, not a Rex route. Never put secrets in URLs.
+To use Rex without Apple Shortcuts, run `python3 rex_bark.py install --reuse-key --tap store`. Tap a **new** notification, then tap **Open** on the [Rex App Store page](https://apps.apple.com/app/id6813649254). This takes two taps and opens the app without selecting a session. Old notifications retain their original links. The store link contains no session or pane data.
+
+A fresh install has no tap URL. Upgrades preserve saved URLs unless you explicitly replace them. Try `python3 rex_bark.py test --tap store` to send a one-off preview. Choose one of `--tap store`, `--tap none`, or `--url` with a trusted app link. For an app that supports routing, `--url 'example://open/{session}?pane={pane}'` inserts percent-encoded Rex IDs. This is a template example, not a Rex route. Never put secrets in URLs.
 
 All sessions on the local Rex server are monitored. Session and pane labels, program names and notification text may be sensitive. No scrollback is read. Use a trusted Bark server. The device key stays in the login Keychain and is sent to the configured origin via HTTPS POST. Icon downloads from GitHub expose the chosen icon number to GitHub, without labels or IDs.
 

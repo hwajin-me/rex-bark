@@ -129,3 +129,48 @@ class Bridge(unittest.TestCase):
                 self.assertFalse(home.exists())
                 self.assertFalse(agent.exists())
                 self.assertIn("delete-generic-password", run.call_args.args[0])
+
+    @patch("rex_bark.read_key", return_value="dummy")
+    @patch("rex_bark.push")
+    @patch.dict("os.environ", {"REX_BLOCK": ""})
+    @patch("builtins.print")
+    def test_tap_preview(self, output, push, key):
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "settings.json"
+            old = '{"url":"shortcuts://run-shortcut?name=Open%20Rex"}'
+            config.write_text(old)
+            with patch.multiple(bridge, CONFIG=config, AGENT=Path(d)/"agent"):
+                for flags, expected in [
+                    (["--tap", "store"], "https://apps.apple.com/app/id6813649254"),
+                    (["--tap", "none"], None),
+                    (["--url", "demo://custom"], "demo://custom"),
+                ]:
+                    with patch("sys.argv", ["bridge", "test", "https://example.org"] + flags):
+                        bridge.main()
+                    self.assertEqual(push.call_args.kwargs.get("url"), expected)
+                    if expected is None:
+                        self.assertNotIn("url", push.call_args.kwargs)
+                self.assertEqual(config.read_text(), old)
+
+    def test_conflicting_tap(self):
+        with patch("sys.argv", ["bridge", "test", "https://example.org", "--tap",
+                                "store", "--url", "demo://open"]), patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                bridge.main()
+
+    @patch("rex_bark.read_key", return_value="dummy")
+    @patch("rex_bark.subprocess.run")
+    def test_tap_upgrade(self, run, key):
+        run.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(cmd, int(cmd[1]=="print"))
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            config = home / "settings.json"
+            config.write_text('{"url":"shortcuts://run-shortcut?name=Open%20Rex","sounds":{"done":"glass"}}')
+            with patch.multiple(bridge, HOME=home, CONFIG=config, AGENT=home/"agent.plist"):
+                args = ["bridge", "install", "https://example.org", "--reuse-key", "--rex", "/bin/echo"]
+                for flags in (["--tap", "store"], []):
+                    with patch("sys.argv", args + flags):
+                        bridge.main()
+                    saved = json.loads(config.read_text())
+                    self.assertEqual(saved["url"], bridge.STORE_URL)
+                    self.assertEqual(saved["sounds"]["done"], "glass")
