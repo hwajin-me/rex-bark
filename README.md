@@ -35,12 +35,12 @@ Idle, working, record removal and ordinary process exit do not imply Stop. Deskt
 
 ```sh
 python3 "$HOME/Library/Application Support/local.rex-bark/rex_bark.py" notify \
-  --event stop --app 'Claude Code' --message 'Agent stopped'
+  --event done --app 'Claude Code' --title 'Login fixes' --message 'All 12 tests passed.'
 ```
 
 Use `--app codex`, `--app agy` or `--app omp` as appropriate. Choose the event explicitly. Do not interpolate untrusted terminal content into shell commands. No agent configuration is changed. Enabling both a hook and native reporting may produce two alerts.
 
-Titles use the reporting app or foreground process, event and session. Bodies show the pane label (or window), short pane ID and supplied notification text. Closed panes may only have IDs. Bark groups by session label. Eight terminal icons are selected by hashing the session and pane IDs. Colors may repeat.
+Titles combine the reporting app, Korean event label and task title. The subtitle identifies the session and pane. When the event lacks a useful title, the bridge asks Rex for the terminal title, then falls back to the session. The body uses the reported status message or desktop notification text. A bare completion gets a service-specific Korean message. The bridge cannot infer results from a status alone. Use `notify --title ... --message ...` for a precise result. Terminal titles may contain sensitive data and are included in pushes when used. Closed panes may only have IDs. Bark groups by session label. Eight terminal icons are selected by hashing the session and pane IDs. Colors may repeat.
 
 ## Tap actions and privacy
 

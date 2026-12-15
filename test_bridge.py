@@ -75,8 +75,9 @@ class Bridge(unittest.TestCase):
         item = ("session:abc", "block:one", "done", "OK", "42", "")
         payload = bridge.render(item, "rex", settings)
         self.assertEqual(payload["url"], "demo://go/session%3Aabc?b=block%3Aone")
-        self.assertEqual(payload["title"], "Codex · Done · Work")
-        self.assertIn("API", payload["body"])
+        self.assertEqual(payload["title"], "Codex · 완료 · OK")
+        self.assertIn("Work · API", payload["subtitle"])
+        self.assertEqual(payload["body"], "42")
         self.assertNotIn("Work", payload["icon"])
         self.assertEqual(payload["group"], "Rex · Work")
 
@@ -174,3 +175,41 @@ class Bridge(unittest.TestCase):
                     saved = json.loads(config.read_text())
                     self.assertEqual(saved["url"], bridge.STORE_URL)
                     self.assertEqual(saved["sounds"]["done"], "glass")
+
+    def test_service_completion(self):
+        for app, name in (("claude", "Claude Code"), ("codex", "Codex"),
+                          ("agy", "agy"), ("oh-my-pi", "OMP")):
+            for msg in ("", "테스트 16개 통과"):
+                item = bridge.parse(event("program_status_changed", record=dict(
+                    app=app, title="로그인 수정", state="done", msg=msg)))
+                push = bridge.render(item, None, bridge.DEFAULTS)
+                self.assertEqual(push["title"], name + " · 완료 · 로그인 수정")
+                self.assertEqual(push["body"], msg or bridge.COMPLETIONS[name])
+                self.assertEqual(push["sound"], "chime")
+
+    @patch("rex_bark.lookup")
+    def test_terminal_title(self, lookup):
+        lookup.side_effect = [dict(label="Work", windows=[]), dict(title="알림 개선")]
+        item = ("session:abc", "block:def", "done", "done", "", "codex")
+        payload = bridge.render(item, "rex", bridge.DEFAULTS)
+        self.assertEqual(payload["title"], "Codex · 완료 · 알림 개선")
+        self.assertIn("Work", payload["subtitle"])
+        self.assertIn("Codex", payload["body"])
+
+    @patch("rex_bark.lookup", side_effect=TimeoutError)
+    def test_closed_pane(self, lookup):
+        item = ("session:abc123", "block:def456", "done", "", "배포 성공", "agy")
+        payload = bridge.render(item, "rex", bridge.DEFAULTS)
+        self.assertEqual(payload["title"], "agy · 완료 · abc123")
+        self.assertEqual(payload["body"], "배포 성공")
+
+    def test_desktop_result(self):
+        item = bridge.parse(event(title="Claude Code: 테스트 완료", body="20 passed, 0 failed"))
+        result = bridge.render(item, None, bridge.DEFAULTS)
+        self.assertEqual(result["title"], "Claude Code · 완료 · 테스트 완료")
+        self.assertEqual(result["body"], "20 passed, 0 failed")
+        self.assertEqual(bridge.classify("Completed with no errors"), "done")
+
+    def test_clean(self):
+        self.assertEqual(bridge.clean("\033[31mHello\033[0m\nworld", 20), "Hello world")
+        self.assertEqual(bridge.clean("테스트 완료", 4), "테스트…")

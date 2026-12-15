@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 STORE_URL = "https://apps.apple.com/app/id6813649254"
 LABEL = "local.rex-bark"
 HOME = Path.home() / "Library/Application Support" / LABEL
@@ -35,12 +35,31 @@ FAILURES = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException,
             RecursionError, subprocess.SubprocessError)
 
 
+AGENTS = {"claude": "Claude Code", "claude code": "Claude Code", "agy": "agy",
+          "codex": "Codex", "omp": "OMP", "oh-my-pi": "OMP", "antigravity": "agy"}
+AGENT_NAME = re.compile(r"\b(claude code|claude|codex|agy|omp|oh-my-pi|antigravity)\b", re.I)
+LABELS = {"done": "완료", "stop": "중단", "question": "입력 요청",
+          "notification": "알림", "bell": "벨"}
+COMPLETIONS = {"Claude Code": "Claude Code가 이번 응답을 마쳤습니다.",
+               "Codex": "Codex가 요청 처리를 마쳤습니다.",
+               "agy": "agy가 이번 작업을 마쳤습니다.",
+               "OMP": "OMP가 이번 실행을 마쳤습니다."}
+
+
+def clean(text, limit):
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = " ".join(text.split())
+    text = "".join(c for c in text if c.isprintable() or c == "\u200d")
+    return text if len(text) <= limit else text[:limit-1].rstrip() + "…"
+
+
 def classify(text):
+    text = re.sub(r"\b(?:0|no)\s+(?:errors?|failed|failures?)\b", "", text, flags=re.I)
     if re.search(r'\?|질문|승인|입력 필요|\b(question[s]?|permission|approval|waiting for (your )?input|needs your)\b', text, re.I):
         return "question"
     if re.search(r'중단|정지|실패|\b(stop(ped)?|interrupt(ed)?|failed|error|cancelled|canceled)\b', text, re.I):
         return "stop"
-    if re.search(r'완료|종료|\b(done|completed?|finished|ready|success)\b', text, re.I):
+    if re.search(r'완료|종료|마쳤|끝났|\b(done|completed?|finished|ready|success)\b', text, re.I):
         return "done"
     return "notification"
 
@@ -64,8 +83,8 @@ def parse(line, bell=False):
             if not kind:
                 return
             app = record.get("effective_app") or record.get("app", "")
-            title = record.get("title") or record.get("kind") or state
-            body = record.get("msg", "")
+            title = record.get("title") or record.get("kind") or ("error" if state == "error" else "")
+            body = record.get("msg") or ""
         elif name == "desktop_notification":
             title, body = data.get("title", ""), data.get("body", "")
             if not (title or body):
@@ -76,7 +95,7 @@ def parse(line, bell=False):
         else:
             return
         if all(isinstance(v, str) for v in (sid, bid, title, body, app)):
-            return sid, bid, kind, title[:150], body[:700], app[:48]
+            return sid, bid, kind, clean(title, 150), clean(body, 700), clean(app, 48)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return
 
@@ -97,7 +116,7 @@ def context(rex, sid, bid, app):
                     for block in layer["blocks"]:
                         if block["block_id"] == bid:
                             label = block.get("label")
-                            if label and label not in ("shell", "terminal"):
+                            if label and label.lower() not in ("shell", "terminal"):
                                 pane = label + " · " + pane
                             elif window.get("label"):
                                 pane = window["label"] + " · " + pane
@@ -106,24 +125,52 @@ def context(rex, sid, bid, app):
                 fg = proc.get("foreground") or {}
                 app = fg.get("name", "")
                 if app in ("node", "bun", "python", "python3"):
-                    app = Path(fg.get("script") or app).stem
+                    script = Path(fg.get("script") or app)
+                    found = AGENT_NAME.search(str(script))
+                    app = found[0] if found else script.stem
         except FAILURES:
             pass
-    return session[:50], pane[:42], app[:48]
+    return clean(session, 50), clean(pane, 42), clean(app or "", 48)
 
 
 def render(item, rex, settings):
     sid, bid, kind, title, body, app = item
     session, pane, app = context(rex, sid, bid, app)
-    agents = {"claude": "Claude Code", "agy": "agy", "codex": "Codex",
-              "omp": "OMP", "oh-my-pi": "OMP", "antigravity": "agy"}
-    match = re.search(r'\b(claude|codex|agy|omp|oh-my-pi|antigravity)\b',
-                      app + " " + title, re.I)
-    agent = agents[match[0].lower()] if match else app or "Rex"
-    detail = " — ".join(dict.fromkeys(x for x in (title, body) if x))
-    payload = dict(title=f"{agent} · {kind.title()} · {session}",
-                   body=f"{pane}\n{detail}", group="Rex · " + session,
-                   sound=settings["sounds"][kind])
+    title, body = clean(title, 150), clean(body, 700)
+    match = AGENT_NAME.search(app)
+    if not match and app.lower() in ("", "shell", "bash", "zsh", "node", "bun", "cli", "index", "rex"):
+        match = AGENT_NAME.match(title) or AGENT_NAME.match(body)
+    agent = AGENTS[match[0].lower()] if match else app or "Rex"
+    label = LABELS[kind]
+    if kind == "question":
+        label = {"permission": "승인 요청", "auth": "인증 요청"}.get(title.lower(), label)
+    if kind == "stop" and title.lower() == "error":
+        label = "오류"
+    task = title
+    prefix = AGENT_NAME.match(task)
+    if prefix and AGENTS[prefix[0].lower()] == agent:
+        task = task[prefix.end():].lstrip(" :·—-")
+    generic = {"done", "completed", "task completed", "finished", "완료", "작업 완료",
+               "question", "blocked", "permission", "auth", "stop", "error", "notification"}
+    if task.casefold().strip(".! ") in generic:
+        task = ""
+    if not task and kind != "bell" and sid.startswith("session:") and bid.startswith("block:") and rex:
+        try:
+            terminal = lookup(rex, "block", "call", "-s", sid, "-b", bid, "title")
+            candidate = clean(terminal.get("title") or "", 100)
+            if candidate.casefold() not in generic | {agent.casefold(), session.casefold()}:
+                task = candidate
+        except FAILURES:
+            pass
+    if body.casefold() in {task.casefold(), title.casefold()} and task:
+        body = ""
+    if kind == "done" and body.casefold().strip(".! ") in {"", "done", "completed", "task completed", "finished", "완료", "작업 완료"}:
+        body = COMPLETIONS.get(agent, f"{agent} 작업이 완료되었습니다.")
+    if not body:
+        body = {"question": "입력을 기다리고 있습니다.", "stop": "실행이 중단되었습니다."}.get(kind, title or label)
+    payload = dict(title=clean(f"{agent} · {label} · {task or session}", 150),
+                   subtitle=f"{session} · {pane}" if task else pane,
+                   body=body, group="Rex · " + session, sound=settings["sounds"][kind])
     if settings["icons"]:
         index = hashlib.sha256((sid + "/" + bid).encode()).digest()[0] % 8
         payload["icon"] = ICONS + str(index) + ".png"
@@ -313,7 +360,8 @@ def main():
     parser.add_argument("--keep-key", action="store_true")
     parser.add_argument("--reuse-key", action="store_true")
     parser.add_argument("--event", choices=SOUNDS, default="notification")
-    parser.add_argument("--message", default="Bark connection test")
+    parser.add_argument("--title", default="", help="Task title for notify or test")
+    parser.add_argument("--message")
     parser.add_argument("--app", default="")
     parser.add_argument("--rex", default=shutil.which("rex"))
     args = parser.parse_args()
@@ -359,7 +407,8 @@ def main():
         return
     bid = os.getenv("REX_BLOCK", "")
     sid = lookup(args.rex, "session", "inspect", bid, "--json")["session_id"] if bid and args.rex else ""
-    item = (sid, bid, args.event, "", args.message[:700], args.app)
+    message = args.message or ("Bark connection test" if args.action == "test" else "")
+    item = (sid, bid, args.event, args.title, message, args.app)
     push(server, key, **render(item, args.rex, settings))
     print("Bark accepted the notification")
 
